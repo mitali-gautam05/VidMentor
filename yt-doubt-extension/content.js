@@ -1,5 +1,4 @@
 const INITIAL_GREETING = "Hi! Ask me anything about this video and I'll answer using its transcript.";
-const REQUEST_TIMEOUT_MS = 25000;
 let isSending = false;
 const indexedVideos = new Set();
 
@@ -214,15 +213,12 @@ function removeTypingIndicator() {
 }
 
 function setInputEnabled(enabled) {
-  document.querySelectorAll("#yt-doubt-input").forEach((input) => {
-    input.disabled = !enabled;
-  });
-  document.querySelectorAll("#yt-doubt-send").forEach((send) => {
-    send.disabled = !enabled;
-  });
-  document.querySelectorAll("#yt-doubt-clear").forEach((clear) => {
-    clear.disabled = !enabled;
-  });
+  const input = document.getElementById("yt-doubt-input");
+  const send = document.getElementById("yt-doubt-send");
+  const clear = document.getElementById("yt-doubt-clear");
+  if (input) input.disabled = !enabled;
+  if (send) send.disabled = !enabled;
+  if (clear) clear.disabled = !enabled;
 }
 
 function finishSending() {
@@ -252,36 +248,11 @@ function sendMessage() {
   setInputEnabled(false);
   showTypingIndicator();
 
-  let completed = false;
-  let timerId = null;
-
-  const handleDone = (callback) => {
-    if (completed) return;
-    completed = true;
-    if (timerId !== null) {
-      clearTimeout(timerId);
-      timerId = null;
-    }
-    try {
-      if (getVideoId() === videoId) {
-        callback();
-      }
-    } finally {
-      finishSending();
-    }
-  };
-
-  timerId = setTimeout(() => {
-    handleDone(() => {
-      addMessage("⚠️ Request timed out. The server took too long to respond. Please try again.", "bot");
-    });
-  }, REQUEST_TIMEOUT_MS);
-
   try {
     chrome.runtime.sendMessage(
       { type: "CHAT", video_id: videoId, query, current_time: currentTime },
       (response) => {
-        handleDone(() => {
+        try {
           const lastError = chrome.runtime.lastError; // read it to avoid console warnings
           if (lastError) {
             addMessage("⚠️ Connection to the extension was lost. Please refresh this page and try again.", "bot");
@@ -293,14 +264,15 @@ function sendMessage() {
           } else {
             addMessage(`⚠️ ${response?.error || "Something went wrong. Try again."}`, "bot");
           }
-        });
+        } finally {
+          finishSending();
+        }
       }
     );
   } catch (err) {
     // Happens when the extension was reloaded while this tab stayed open
-    handleDone(() => {
-      addMessage("⚠️ Extension was updated. Please refresh this page and try again.", "bot");
-    });
+    finishSending();
+    addMessage("⚠️ Extension was updated. Please refresh this page and try again.", "bot");
   }
 }
 
