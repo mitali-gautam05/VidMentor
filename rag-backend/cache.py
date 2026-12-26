@@ -2,6 +2,7 @@ import os
 import json
 import logging
 import time
+import uuid
 import faiss
 import re
 import numpy as np
@@ -18,8 +19,14 @@ REDIS_KEY_PREFIX = "vidmentor:cache:v1:"
 # After a Redis failure, skip Redis for this many seconds so requests don't each wait on the timeout.
 REDIS_BACKOFF_SEC = 30
 
-if CACHE_BACKEND == "disk":
-    os.makedirs(CACHE_DIR, exist_ok=True)
+# Maximum allowed modification time difference between .index and _chunks.json.
+# Files written together have identical timestamps; drift indicates an interrupted write.
+MAX_PAIR_DRIFT_SEC = 5.0
+
+# Bounded retry parameters for Windows sharing violations during atomic replace.
+MAX_REPLACE_RETRIES = 15
+INITIAL_REPLACE_DELAY_SEC = 0.01
+MAX_REPLACE_DELAY_SEC = 0.05
 
 # In-memory cache: cache_key -> (chunks, index)
 video_cache = {}
@@ -27,11 +34,13 @@ video_cache = {}
 # YouTube ID pattern: 11 characters from A-Z, a-z, 0-9, _, -
 VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
 
+
 def _validate_video_id(video_id: str) -> str:
     """Validate video_id format and reject path traversal attempts."""
     if not VIDEO_ID_PATTERN.fullmatch(video_id):
         raise ValueError("Invalid video_id format. Must be 11 characters from A-Z, a-z, 0-9, _, -")
     return video_id
+
 
 def get_cache_key(video_id: str, model_name: str | None = None) -> str:
     _validate_video_id(video_id)
@@ -49,27 +58,188 @@ def _valid_chunks(chunks):
     return all(isinstance(c, dict) and "text" in c and "start" in c for c in chunks)
 
 
+def _cleanup_file(path: str) -> None:
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _purge_cache_pair(idx_path: str, chunks_path: str) -> None:
+    """Remove an invalid, corrupted, or mismatched cache pair."""
+    _cleanup_file(idx_path)
+    _cleanup_file(chunks_path)
+
+
+def cleanup_stale_tmp_files(cache_dir: str | None = None, stale_age_sec: float = 300.0) -> int:
+    """Remove orphaned temporary files left behind by crashed or killed processes.
+
+    Files in cache_dir matching '*.tmp.*' or ending with '.tmp' older than
+    stale_age_sec (default 300s) are deleted. If stale_age_sec is 0, all temporary
+    files are removed immediately.
+    """
+    target_dir = cache_dir if cache_dir is not None else CACHE_DIR
+    if not os.path.isdir(target_dir):
+        return 0
+
+    now = time.time()
+    cleaned = 0
+    try:
+        for entry in os.scandir(target_dir):
+            if entry.is_file() and (".tmp." in entry.name or entry.name.endswith(".tmp")):
+                try:
+                    mtime = entry.stat().st_mtime
+                    if (now - mtime) >= stale_age_sec:
+                        os.remove(entry.path)
+                        cleaned += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return cleaned
+
+
+def _is_windows_sharing_violation(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, PermissionError)
+        or getattr(exc, "winerror", None) in (5, 32)
+        or "Permission denied" in str(exc)
+    )
+
+
+def _atomic_replace(
+    src: str,
+    dst: str,
+    retries: int = MAX_REPLACE_RETRIES,
+    delay: float = INITIAL_REPLACE_DELAY_SEC,
+) -> None:
+    """Atomically replace dst with src, retrying briefly on Windows sharing violations.
+
+    Bounded with a strictly clamped maximum retry count and capped delay to prevent hangs.
+    """
+    max_attempts = max(1, min(retries, 30))
+    current_delay = delay
+    for attempt in range(max_attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except (PermissionError, OSError) as e:
+            if not _is_windows_sharing_violation(e) or attempt == max_attempts - 1:
+                raise
+            time.sleep(current_delay)
+            current_delay = min(current_delay * 1.5, MAX_REPLACE_DELAY_SEC)
+
+
 class DiskStore:
     """Cache on local disk (or a mounted persistent volume). Reads cache.CACHE_DIR on every call."""
 
     def save(self, key, chunks, index):
         os.makedirs(CACHE_DIR, exist_ok=True)
-        faiss.write_index(index, f"{CACHE_DIR}/{key}.index")
-        with open(f"{CACHE_DIR}/{key}_chunks.json", "w", encoding="utf-8") as f:
-            json.dump(chunks, f, ensure_ascii=False)
+        idx_path = os.path.join(CACHE_DIR, f"{key}.index")
+        chunks_path = os.path.join(CACHE_DIR, f"{key}_chunks.json")
 
-    def load(self, key):
-        idx_path = f"{CACHE_DIR}/{key}.index"
-        chunks_path = f"{CACHE_DIR}/{key}_chunks.json"
-        if os.path.exists(idx_path) and os.path.exists(chunks_path):
+        # Stage to unique temporary files in CACHE_DIR so os.replace stays on the same filesystem.
+        tmp_chunks = f"{chunks_path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        tmp_idx = f"{idx_path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+
+        try:
+            with open(tmp_chunks, "w", encoding="utf-8") as f:
+                json.dump(chunks, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+
+            faiss.write_index(index, tmp_idx)
+            with open(tmp_idx, "a+b") as f:
+                f.flush()
+                os.fsync(f.fileno())
+
+            # Synchronize modification timestamps so load() can detect interrupted two-phase writes.
+            write_time = time.time()
+            os.utime(tmp_idx, (write_time, write_time))
+            os.utime(tmp_chunks, (write_time, write_time))
+
+            _atomic_replace(tmp_idx, idx_path)
+            _atomic_replace(tmp_chunks, chunks_path)
+        except Exception as e:
+            _cleanup_file(tmp_chunks)
+            _cleanup_file(tmp_idx)
+            logger.error("Failed to save disk cache for %s: %s", key, e)
+            raise
+
+    def load(self, key, retries: int = 5, retry_delay: float = 0.005):
+        idx_path = os.path.join(CACHE_DIR, f"{key}.index")
+        chunks_path = os.path.join(CACHE_DIR, f"{key}_chunks.json")
+
+        max_attempts = max(1, min(retries, 10))
+        for attempt in range(max_attempts):
+            idx_exists = os.path.exists(idx_path)
+            chunks_exists = os.path.exists(chunks_path)
+
+            # Cold-cache miss: return immediately without sleeping when neither file exists.
+            if not idx_exists and not chunks_exists:
+                return None
+
+            # Exactly one file exists: a two-phase replacement may be in progress.
+            if not (idx_exists and chunks_exists):
+                if attempt < max_attempts - 1:
+                    time.sleep(retry_delay)
+                    continue
+                return None
+
             try:
+                mtime_idx = os.path.getmtime(idx_path)
+                mtime_chunks = os.path.getmtime(chunks_path)
+                if abs(mtime_idx - mtime_chunks) > MAX_PAIR_DRIFT_SEC:
+                    if attempt < max_attempts - 1:
+                        time.sleep(retry_delay)
+                        continue
+                    logger.warning(
+                        "Cache files for %s have mismatched timestamps (drift=%.2fs), purging stale pair",
+                        key,
+                        abs(mtime_idx - mtime_chunks),
+                    )
+                    _purge_cache_pair(idx_path, chunks_path)
+                    return None
+
                 with open(chunks_path, "r", encoding="utf-8") as f:
                     chunks = json.load(f)
+
                 if not _valid_chunks(chunks):
+                    logger.warning("Cache chunks for %s failed validation, purging pair", key)
+                    _purge_cache_pair(idx_path, chunks_path)
                     return None
-                return chunks, faiss.read_index(idx_path)
-            except (json.JSONDecodeError, ValueError, OSError):
+
+                index = faiss.read_index(idx_path)
+                if index.ntotal != len(chunks):
+                    if attempt < max_attempts - 1:
+                        time.sleep(retry_delay)
+                        continue
+                    logger.warning(
+                        "Cache files for %s have mismatched counts (index.ntotal=%d, len(chunks)=%d), purging pair",
+                        key,
+                        index.ntotal,
+                        len(chunks),
+                    )
+                    _purge_cache_pair(idx_path, chunks_path)
+                    return None
+
+                return chunks, index
+            except (PermissionError, OSError, RuntimeError) as e:
+                if _is_windows_sharing_violation(e) and attempt < max_attempts - 1:
+                    time.sleep(retry_delay)
+                    continue
+                if isinstance(e, RuntimeError) and not _is_windows_sharing_violation(e):
+                    logger.warning("Corrupt FAISS index for %s (%s), purging pair", key, e)
+                    _purge_cache_pair(idx_path, chunks_path)
+                    return None
+                logger.warning("Failed to load disk cache for %s, treating as miss: %s", key, e)
                 return None
+            except (json.JSONDecodeError, ValueError) as e:
+                logger.warning("Corrupt disk cache for %s (%s), purging pair", key, e)
+                _purge_cache_pair(idx_path, chunks_path)
+                return None
+
         return None
 
 
@@ -156,6 +326,7 @@ class RedisStore:
 _redis_store = None
 _warned_backends = set()
 
+
 def get_store():
     """Return the store chosen by CACHE_BACKEND (disk unless set to redis)."""
     global _redis_store
@@ -169,9 +340,15 @@ def get_store():
     return DiskStore()
 
 
+if CACHE_BACKEND == "disk":
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    cleanup_stale_tmp_files()
+
+
 # Kept under the old names so indexer.py and existing callers keep working.
 def save_to_disk(video_id, chunks, index, model_name=None):
     get_store().save(get_cache_key(video_id, model_name), chunks, index)
+
 
 def load_from_disk(video_id, model_name=None):
     return get_store().load(get_cache_key(video_id, model_name))
