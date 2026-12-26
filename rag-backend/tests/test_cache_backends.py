@@ -55,9 +55,9 @@ class FakePipeline:
         return [True] * len(self.ops)
 
 
-def make_index():
+def make_index(n=2):
     index = faiss.IndexFlatIP(4)
-    index.add(np.array([[1.0, 0.0, 0.0, 0.0]], dtype="float32"))
+    index.add(np.eye(n, 4, dtype="float32"))
     return index
 
 
@@ -94,7 +94,7 @@ def test_redis_round_trip_through_wrappers(monkeypatch):
     loaded_chunks, loaded_index = cache.load_from_disk("vid00000000")
     assert loaded_chunks == CHUNKS
     assert loaded_index.d == 4
-    assert loaded_index.ntotal == 1
+    assert loaded_index.ntotal == 2
 
 
 def test_redis_miss_for_unknown_video(monkeypatch):
