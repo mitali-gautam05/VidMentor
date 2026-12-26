@@ -1,4 +1,3 @@
-
 import logging
 
 from youtube_transcript_api import YouTubeTranscriptApi
@@ -10,6 +9,10 @@ from youtube_transcript_api._errors import (
 from config import PREFERRED_LANGS
 
 logger = logging.getLogger(__name__)
+
+
+class PermanentTranscriptError(str):
+    """String subclass marking permanent transcript failures safe for negative caching."""
 
 
 def get_transcript(video_id, preferred_langs=PREFERRED_LANGS):
@@ -28,8 +31,20 @@ def get_transcript(video_id, preferred_langs=PREFERRED_LANGS):
             first_available = next(iter(transcript_list))
             return first_available.fetch().to_raw_data(), None
 
-        except StopIteration:
-            return None, "No transcript available in any language for this video."
+        except (StopIteration, NoTranscriptFound):
+            return None, PermanentTranscriptError(
+                "No transcript available in any language for this video."
+            )
+
+        except TranscriptsDisabled:
+            return None, PermanentTranscriptError(
+                "Captions are disabled for this video."
+            )
+
+        except VideoUnavailable:
+            return None, PermanentTranscriptError(
+                "Video not found or unavailable."
+            )
 
         except Exception:
             logger.exception(
@@ -39,10 +54,10 @@ def get_transcript(video_id, preferred_langs=PREFERRED_LANGS):
             return None, "No transcript available in any language for this video."
 
     except TranscriptsDisabled:
-        return None, "Captions are disabled for this video."
+        return None, PermanentTranscriptError("Captions are disabled for this video.")
 
     except VideoUnavailable:
-        return None, "Video not found or unavailable."
+        return None, PermanentTranscriptError("Video not found or unavailable.")
 
     except Exception:
         logger.exception(
